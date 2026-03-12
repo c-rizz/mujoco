@@ -22,9 +22,11 @@
 #include <mujoco/mjmodel.h>
 #include <mujoco/mjsan.h>  // IWYU pragma: keep
 #include <mujoco/mjxmacro.h>
+#include "engine/engine_init.h"
 #include "engine/engine_core_util.h"
 #include "engine/engine_core_smooth.h"
 #include "engine/engine_memory.h"
+#include "engine/engine_sleep.h"
 #include "engine/engine_util_blas.h"
 #include "engine/engine_util_errmem.h"
 #include "engine/engine_util_misc.h"
@@ -44,6 +46,25 @@
 
 //-------------------------- utility functions -----------------------------------------------------
 
+
+// basis functions for flex strain constraints
+static void basis(int order, int i, mjtNum p, mjtNum* phi, mjtNum* dphi) {
+  if (order == 1) {
+    *phi = (i == 0 ? 1 - p : p);
+    *dphi = (i == 0 ? -1 : 1);
+  } else {
+    if (i == 0) {
+      *phi = 2 * p * p - 3 * p + 1;
+      *dphi = 4 * p - 3;
+    } else if (i == 1) {
+      *phi = 4 * (p - p * p);
+      *dphi = 4 * (1 - 2 * p);
+    } else {
+      *phi = 2 * p * p - p;
+      *dphi = 4 * p - 1;
+    }
+  }
+}
 
 
 // allocate efc arrays on arena, return 1 on success, 0 on failure
@@ -83,7 +104,6 @@ static int arenaAllocEfc(const mjModel* m, mjData* d) {
 }
 
 
-
 // determine type of solver
 int mj_isDual(const mjModel* m) {
   if (m->opt.solver == mjSOL_PGS || m->opt.noslip_iterations > 0) {
@@ -92,7 +112,6 @@ int mj_isDual(const mjModel* m) {
     return 0;
   }
 }
-
 
 
 // assign/clamp contact friction parameters
@@ -110,7 +129,6 @@ void mj_assignFriction(const mjModel* m, mjtNum* target, const mjtNum* source) {
 
 
 
-
 // assign/override contact reference parameters
 void mj_assignRef(const mjModel* m, mjtNum* target, const mjtNum* source) {
   if (mjENABLED(mjENBL_OVERRIDE)) {
@@ -119,7 +137,6 @@ void mj_assignRef(const mjModel* m, mjtNum* target, const mjtNum* source) {
     mju_copy(target, source, mjNREF);
   }
 }
-
 
 
 // assign/override contact impedance parameters
@@ -132,7 +149,6 @@ void mj_assignImp(const mjModel* m, mjtNum* target, const mjtNum* source) {
 }
 
 
-
 // assign/override contact margin
 mjtNum mj_assignMargin(const mjModel* m, mjtNum source) {
   if (mjENABLED(mjENBL_OVERRIDE)) {
@@ -141,7 +157,6 @@ mjtNum mj_assignMargin(const mjModel* m, mjtNum source) {
     return source;
   }
 }
-
 
 
 // compute element bodies and weights for given contact point, return #bodies
@@ -178,28 +193,36 @@ static int mj_elemBodyWeight(const mjModel* m, const mjData* d, int f, int e, in
   }
 
   // normalize weights
-  mju_normalize(weight, dim+1);
+  mjtNum sum = mju_sum(weight, dim+1);
+  if (sum < mjMINVAL) {
+    mjERROR("element body weight sum < mjMINVAL");
+  }
+  mju_scl(weight, weight, 1.0/sum, dim+1);
   return dim+1;
 }
 
 
-
 // compute body weights for a given contact vertex, return #bodies
-static int mj_vertBodyWeight(const mjModel* m, const mjData* d, int f, int v,
-                             const mjtNum point[3], int* body, mjtNum* weight, mjtNum bw) {
-  mjtNum* coord = m->flex_vert0 + 3*v;
+static int mj_vertBodyWeight(const mjModel* m, const mjData* d, int f, int* v,
+                             int* body, mjtNum* bweight, const mjtNum* vweight, int nw) {
+  if (nw == 0) {
+    return 0;
+  }
+
+  mjtNum coord[3] = {0, 0, 0};
+  for (int i = 0; i < nw; i++) {
+    mju_addToScl3(coord,  m->flex_vert0 + 3*v[i], vweight[i]);
+  }
   int nstart = m->flex_nodeadr[f];
   int nend = m->flex_nodeadr[f] + m->flex_nodenum[f];
   int nb = 0;
 
   for (int i = nstart; i < nend; i++) {
-    mjtNum w = ((i-nstart)&1 ? coord[2] : 1-coord[2]) *
-               ((i-nstart)&2 ? coord[1] : 1-coord[1]) *
-               ((i-nstart)&4 ? coord[0] : 1-coord[0]);
+    mjtNum w = mju_evalBasis(coord, i-nstart, m->flex_interp[f]);
     if (w < 1e-5) {
       continue;
     }
-    if (weight) weight[nb] = w * bw;
+    if (bweight) bweight[nb] = w;
     body[nb++] = m->flex_nodebodyid[i];
   }
 
@@ -207,15 +230,8 @@ static int mj_vertBodyWeight(const mjModel* m, const mjData* d, int f, int v,
 }
 
 
-
 // add contact to d->contact list; return 0 if success; 1 if buffer full
 int mj_addContact(const mjModel* m, mjData* d, const mjContact* con) {
-  // if nconmax is specified and ncon >= nconmax, warn and return error
-  if (m->nconmax != -1 && d->ncon >= m->nconmax) {
-    mj_warning(d, mjWARN_CONTACTFULL, d->ncon);
-    return 1;
-  }
-
   // move arena pointer back to the end of the existing contact array and invalidate efc_ arrays
   d->parena = d->ncon * sizeof(mjContact);
 #ifdef ADDRESS_SANITIZER
@@ -236,7 +252,6 @@ int mj_addContact(const mjModel* m, mjData* d, const mjContact* con) {
   d->ncon++;
   return 0;
 }
-
 
 
 // add #size rows to constraint Jacobian; set pos, margin, frictionloss, type, id
@@ -334,7 +349,6 @@ static void mj_addConstraint(const mjModel* m, mjData* d,
 }
 
 
-
 // multiply Jacobian by vector
 void mj_mulJacVec(const mjModel* m, const mjData* d, mjtNum* res, const mjtNum* vec) {
   // exit if no constraints
@@ -353,7 +367,6 @@ void mj_mulJacVec(const mjModel* m, const mjData* d, mjtNum* res, const mjtNum* 
     mju_mulMatVec(res, d->efc_J, vec, d->nefc, m->nv);
   }
 }
-
 
 
 // multiply JacobianT by vector
@@ -376,7 +389,6 @@ void mj_mulJacTVec(const mjModel* m, const mjData* d, mjtNum* res, const mjtNum*
 }
 
 
-
 //--------------------- instantiate constraints by type --------------------------------------------
 
 // equality constraints
@@ -384,6 +396,7 @@ void mj_instantiateEquality(const mjModel* m, mjData* d) {
   int issparse = mj_isSparse(m), nv = m->nv;
   int id[2], size, NV, NV2, *chain = NULL, *chain2 = NULL, *buf_ind = NULL;
   int flex_edgeadr, flex_edgenum;
+  int flex_vertadr, flex_vertnum;
   mjtNum cpos[6], pos[2][3], ref[2], dif, deriv;
   mjtNum quat[4], quat1[4], quat2[4], quat3[4], axis[3];
   mjtNum *jac[2], *jacdif, *data, *sparse_buf = NULL;
@@ -392,6 +405,9 @@ void mj_instantiateEquality(const mjModel* m, mjData* d) {
   if (mjDISABLED(mjDSBL_EQUALITY) || m->nemax == 0) {
     return;
   }
+
+  // sleep filtering
+  int sleep_filter = mjENABLED(mjENBL_SLEEP) && d->ntree_awake < m->ntree;
 
   mj_markStack(d);
 
@@ -408,7 +424,13 @@ void mj_instantiateEquality(const mjModel* m, mjData* d) {
 
   // find active equality constraints
   for (int i=0; i < m->neq; i++) {
+    // skip inactive
     if (!d->eq_active[i]) {
+      continue;
+    }
+
+    // skip sleeping
+    if (sleep_filter && mj_sleepState(m, d, mjOBJ_EQUALITY, i) == mjS_ASLEEP) {
       continue;
     }
 
@@ -446,7 +468,7 @@ void mj_instantiateEquality(const mjModel* m, mjData* d) {
 
       // compute Jacobian difference (opposite of contact: 0 - 1)
       NV = mj_jacDifPair(m, d, chain, body_id[1], body_id[0], pos[1], pos[0],
-                          jac[1], jac[0], jacdif, NULL, NULL, NULL);
+                          jac[1], jac[0], jacdif, NULL, NULL, NULL, issparse);
 
       // copy difference into jac[0]
       mju_copy(jac[0], jacdif, 3*NV);
@@ -482,7 +504,7 @@ void mj_instantiateEquality(const mjModel* m, mjData* d) {
       // compute error Jacobian (opposite of contact: 0 - 1)
       NV = mj_jacDifPair(m, d, chain, body_id[1], body_id[0], pos[1], pos[0],
                           jac[1], jac[0], jacdif,
-                          jac[1]+3*nv, jac[0]+3*nv, jacdif+3*nv);
+                          jac[1]+3*nv, jac[0]+3*nv, jacdif+3*nv, issparse);
 
       // copy difference into jac[0], compress translation:rotation if sparse
       mju_copy(jac[0], jacdif, 3*NV);
@@ -565,18 +587,17 @@ void mj_instantiateEquality(const mjModel* m, mjData* d) {
 
           // copy Jacobian: sparse or dense
           if (issparse) {
-            // add first or second chain
             if (j == 0) {
-              NV = d->ten_J_rownnz[id[j]];
-              mju_copyInt(chain, d->ten_J_colind+d->ten_J_rowadr[id[j]], NV);
-              mju_copy(jac[j], d->ten_J+d->ten_J_rowadr[id[j]], NV);
+              NV = m->ten_J_rownnz[id[j]];
+              mju_copyInt(chain, m->ten_J_colind+m->ten_J_rowadr[id[j]], NV);
+              mju_copy(jac[j], d->ten_J+m->ten_J_rowadr[id[j]], NV);
             } else {
-              NV2 = d->ten_J_rownnz[id[j]];
-              mju_copyInt(chain2, d->ten_J_colind+d->ten_J_rowadr[id[j]], NV2);
-              mju_copy(jac[j], d->ten_J+d->ten_J_rowadr[id[j]], NV2);
+              NV2 = m->ten_J_rownnz[id[j]];
+              mju_copyInt(chain2, m->ten_J_colind+m->ten_J_rowadr[id[j]], NV2);
+              mju_copy(jac[j], d->ten_J+m->ten_J_rowadr[id[j]], NV2);
             }
           } else {
-            mju_copy(jac[j], d->ten_J+id[j]*nv, nv);
+            mju_sparse2dense(jac[j], d->ten_J, 1, nv, m->ten_J_rownnz+id[j], m->ten_J_rowadr+id[j], m->ten_J_colind);
           }
         }
       }
@@ -611,29 +632,359 @@ void mj_instantiateEquality(const mjModel* m, mjData* d) {
       size = 1;
       break;
 
-    case mjEQ_FLEX:
-      flex_edgeadr = m->flex_edgeadr[id[0]];
-      flex_edgenum = m->flex_edgenum[id[0]];
-      // add one constraint per non-rigid edge
-      for (int e=flex_edgeadr; e < flex_edgeadr+flex_edgenum; e++) {
-        // skip rigid
-        if (m->flexedge_rigid[e]) {
-          continue;
+    case mjEQ_FLEXSTRAIN: {
+      // strain constraint mode: add 24 constraints (3 invariants at 8 Gauss points)
+      int f = id[0];
+      int nodenum = m->flex_nodenum[f];
+      int* bodyid = m->flex_nodebodyid + m->flex_nodeadr[f];
+      int order = m->flex_interp[f];
+
+      // skip if not interpolated (order == 0 or no nodes)
+      if (!order || !nodenum) {
+        break;
+      }
+
+      // allocate stack for node positions and Jacobians
+      mj_markStack(d);
+      mjtNum* xpos = mjSTACKALLOC(d, 3*nodenum, mjtNum);
+      mjtNum* node_jac = mjSTACKALLOC(d, 3*nodenum*nv, mjtNum);
+      int* chain_col = mjSTACKALLOC(d, nv, int);
+      mjtNum* strain_jac = mjSTACKALLOC(d, nv, mjtNum);
+
+      // compute global node positions from body states
+      // Green-Lagrange strain E = ½(F'F - I) is rotationally invariant,
+      // so we don't need corotational decomposition - use global positions directly
+      int nstart = m->flex_nodeadr[f];
+      for (int n = 0; n < nodenum; n++) {
+        if (m->flex_centered[f]) {
+          mju_copy3(xpos + 3*n, d->xpos + 3*bodyid[n]);
+        } else {
+          mju_mulMatVec3(xpos + 3*n, d->xmat + 9*bodyid[n], m->flex_node + 3*(n + nstart));
+          mju_addTo3(xpos + 3*n, d->xpos + 3*bodyid[n]);
+        }
+      }
+
+      // compute node Jacobians in global frame (3*nodenum rows x nv cols)
+      mjtNum* blk_jac = mjSTACKALLOC(d, 3*nv, mjtNum);
+      mju_zero(node_jac, 3*nodenum*nv);
+      for (int n = 0; n < nodenum; n++) {
+        int chain_nnz = mj_bodyChain(m, bodyid[n], chain_col);
+        mju_zero(blk_jac, 3*nv);
+        mj_jacSparse(m, d, blk_jac, NULL, xpos + 3*n, bodyid[n], chain_nnz, chain_col);
+
+        // expand sparse Jacobian to dense row format
+        for (int r = 0; r < 3; r++) {
+          for (int k = 0; k < chain_nnz; k++) {
+            node_jac[(3*n + r)*nv + chain_col[k]] = blk_jac[r*chain_nnz + k];
+          }
+        }
+      }
+
+      // compute combined chain for all nodes (for sparse mode)
+      int* combined_chain = mjSTACKALLOC(d, nv, int);
+      int combined_nnz = 0;
+      if (issparse) {
+        // mark which DOFs are used by any node body
+        int* dof_used = mjSTACKALLOC(d, nv, int);
+        mju_zeroInt(dof_used, nv);
+        for (int n = 0; n < nodenum; n++) {
+          int temp_chain[200];  // max DOFs per body
+          int temp_nnz = mj_bodyChain(m, bodyid[n], temp_chain);
+          for (int k = 0; k < temp_nnz; k++) {
+            dof_used[temp_chain[k]] = 1;
+          }
         }
 
-        // position error
-        cpos[0] = d->flexedge_length[e] - m->flexedge_length0[e];
+        // build combined chain from marked DOFs
+        for (int q = 0; q < nv; q++) {
+          if (dof_used[q]) {
+            combined_chain[combined_nnz++] = q;
+          }
+        }
+      }
 
-        // add constraint: sparse or dense
-        if (issparse) {
-          mj_addConstraint(m, d, d->flexedge_J+d->flexedge_J_rowadr[e], cpos, 0, 0,
-                            1, mjCNSTR_EQUALITY, i,
-                            d->flexedge_J_rownnz[e],
-                            d->flexedge_J_colind+d->flexedge_J_rowadr[e]);
-        } else {
-          mj_addConstraint(m, d, d->flexedge_J+e*nv, cpos, 0, 0,
-                            1, mjCNSTR_EQUALITY, i,
-                            0, NULL);
+      // Gauss-Legendre quadrature points in [0,1]^3
+      // order=1: 2x2x2=8 points, order=2: 3x3x3=27 points
+      int nquad = order + 1;  // quadrature order per axis
+      int ngauss = nquad * nquad * nquad;  // total Gauss points
+
+      // 1D Gauss-Legendre points and weights on [0,1]
+      mjtNum gp1d[3];  // max 3 points for order=2
+      if (nquad == 2) {
+        gp1d[0] = 0.5 - 0.5/mju_sqrt(3.0);  // ~ 0.211
+        gp1d[1] = 0.5 + 0.5/mju_sqrt(3.0);  // ~ 0.789
+      } else {  // nquad == 3
+        gp1d[0] = 0.5 - 0.5*mju_sqrt(0.6);  // ~ 0.113
+        gp1d[1] = 0.5;                      // 0.5
+        gp1d[2] = 0.5 + 0.5*mju_sqrt(0.6);  // ~ 0.887
+      }
+
+      // build 3D Gauss points array (max 27 points)
+      mjtNum gauss[27][3];
+      for (int gi = 0; gi < nquad; gi++) {
+        for (int gj = 0; gj < nquad; gj++) {
+          for (int gk = 0; gk < nquad; gk++) {
+            int idx = gi*nquad*nquad + gj*nquad + gk;
+            gauss[idx][0] = gp1d[gi];
+            gauss[idx][1] = gp1d[gj];
+            gauss[idx][2] = gp1d[gk];
+          }
+        }
+      }
+
+      // loop over Gauss points
+      // get reference positions from m->flex_node0 (Cartesian positions at qpos0)
+      mjtNum* refpos = mjSTACKALLOC(d, 3*nodenum, mjtNum);
+      for (int n = 0; n < nodenum; n++) {
+        mju_copy3(refpos + 3*n, m->flex_node0 + 3*(n + nstart));
+      }
+
+      for (int g = 0; g < ngauss; g++) {
+        mjtNum* p = gauss[g];
+
+        // compute current position gradient dxcur/dxi
+        mjtNum Fcur[9];
+        mju_defGradient(Fcur, p, xpos, order);
+
+        // compute reference position gradient dxref/dxi
+        mjtNum Fref[9];
+        mju_defGradient(Fref, p, refpos, order);
+
+        // compute true deformation gradient F = Fcur * inv(Fref)
+        // F maps from reference to current configuration
+        mjtNum Fref_inv[9];
+        mju_transpose(Fref_inv, Fref, 3, 3);  // start with transpose for cofactor
+        mjtNum det = Fref[0]*(Fref[4]*Fref[8] - Fref[5]*Fref[7]) -
+                     Fref[1]*(Fref[3]*Fref[8] - Fref[5]*Fref[6]) +
+                     Fref[2]*(Fref[3]*Fref[7] - Fref[4]*Fref[6]);
+
+        // compute adjugate (cofactor transposed)
+        Fref_inv[0] =  (Fref[4]*Fref[8] - Fref[5]*Fref[7]) / det;
+        Fref_inv[1] = -(Fref[1]*Fref[8] - Fref[2]*Fref[7]) / det;
+        Fref_inv[2] =  (Fref[1]*Fref[5] - Fref[2]*Fref[4]) / det;
+        Fref_inv[3] = -(Fref[3]*Fref[8] - Fref[5]*Fref[6]) / det;
+        Fref_inv[4] =  (Fref[0]*Fref[8] - Fref[2]*Fref[6]) / det;
+        Fref_inv[5] = -(Fref[0]*Fref[5] - Fref[2]*Fref[3]) / det;
+        Fref_inv[6] =  (Fref[3]*Fref[7] - Fref[4]*Fref[6]) / det;
+        Fref_inv[7] = -(Fref[0]*Fref[7] - Fref[1]*Fref[6]) / det;
+        Fref_inv[8] =  (Fref[0]*Fref[4] - Fref[1]*Fref[3]) / det;
+
+        // F = Fcur * Fref_inv
+        mjtNum F[9];
+        mju_mulMatMat(F, Fcur, Fref_inv, 3, 3, 3);
+
+        // compute C = F'*F (right Cauchy-Green tensor)
+        mjtNum C[9];
+        mju_mulMatTMat3(C, F, F);
+
+        // compute Green-Lagrange strain E = 0.5*(C - I)
+        mjtNum E[9];
+        for (int j = 0; j < 9; j++) {
+          E[j] = 0.5 * C[j];
+        }
+        E[0] -= 0.5;
+        E[4] -= 0.5;
+        E[8] -= 0.5;
+
+        // compute 3 invariants of E
+        // I1 = tr(E) = E[0] + E[4] + E[8]
+        mjtNum I1 = E[0] + E[4] + E[8];
+
+        // I2 = 0.5*(tr(E)^2 - tr(E^2))
+        mjtNum trE2 = E[0]*E[0] + E[1]*E[3] + E[2]*E[6] +
+                      E[3]*E[1] + E[4]*E[4] + E[5]*E[7] +
+                      E[6]*E[2] + E[7]*E[5] + E[8]*E[8];
+        mjtNum I2 = 0.5 * (I1*I1 - trE2);
+
+        // I3 = det(E)
+        mjtNum I3 = E[0]*(E[4]*E[8] - E[5]*E[7]) -
+                    E[1]*(E[3]*E[8] - E[5]*E[6]) +
+                    E[2]*(E[3]*E[7] - E[4]*E[6]);
+
+        // compute shape function gradients at this Gauss point
+        // grad[n][k] = d(basis_n)/d(p_k), for n in [0, nodenum), k in [0,3)
+        // indexing matches mju_defGradient: idx = i*(order+1)^2 + j*(order+1) + k
+        mjtNum grad[27][3];  // max 27 nodes for order=2
+        int npoint = (order + 1) * (order + 1) * (order + 1);
+        for (int n = 0; n < npoint; n++) {
+          int stride = order + 1;
+          int ix = n / (stride * stride);
+          int iy = (n / stride) % stride;
+          int iz = n % stride;
+
+          mjtNum phi_x, phi_y, phi_z, dphi_x, dphi_y, dphi_z;
+          basis(order, ix, p[0], &phi_x, &dphi_x);
+          basis(order, iy, p[1], &phi_y, &dphi_y);
+          basis(order, iz, p[2], &phi_z, &dphi_z);
+
+          grad[n][0] = dphi_x * phi_y * phi_z;
+          grad[n][1] = phi_x * dphi_y * phi_z;
+          grad[n][2] = phi_x * phi_y * dphi_z;
+        }
+
+        // compute Jacobian for each invariant
+        mjtNum invariants[3] = {I1, I2, I3};
+
+        for (int inv = 0; inv < 3; inv++) {
+          cpos[0] = invariants[inv];
+
+          // compute dI/dE (3x3 symmetric, stored as 9)
+          mjtNum dIdE[9];
+          if (inv == 0) {
+            // dI1/dE = I (identity)
+            mju_zero(dIdE, 9);
+            dIdE[0] = dIdE[4] = dIdE[8] = 1.0;
+          } else if (inv == 1) {
+            // dI2/dE = tr(E)*I - E
+            mju_zero(dIdE, 9);
+            dIdE[0] = I1 - E[0];
+            dIdE[4] = I1 - E[4];
+            dIdE[8] = I1 - E[8];
+            dIdE[1] = -E[1]; dIdE[3] = -E[3];
+            dIdE[2] = -E[2]; dIdE[6] = -E[6];
+            dIdE[5] = -E[5]; dIdE[7] = -E[7];
+          } else {
+            // dI3/dE = cofactor(E) = det(E) * E^{-T} for invertible E
+            // For small strain, use adjugate directly
+            dIdE[0] =   E[4]*E[8] - E[5]*E[7];
+            dIdE[1] = -(E[1]*E[8] - E[2]*E[7]);
+            dIdE[2] =   E[1]*E[5] - E[2]*E[4];
+            dIdE[3] = -(E[3]*E[8] - E[5]*E[6]);
+            dIdE[4] =   E[0]*E[8] - E[2]*E[6];
+            dIdE[5] = -(E[0]*E[5] - E[2]*E[3]);
+            dIdE[6] =   E[3]*E[7] - E[4]*E[6];
+            dIdE[7] = -(E[0]*E[7] - E[1]*E[6]);
+            dIdE[8] =   E[0]*E[4] - E[1]*E[3];
+          }
+
+          // dI/dx_n = sum over i,j: dI/dE_ij * dE_ij/dx_n
+          // where dE_ij/dx_n = 0.5 * d(F'F)_ij/dx_n
+          // d(F'F)_ij/dx_n = sum_k (dF_ki/dx_n * F_kj + F_ki * dF_kj/dx_n)
+          //
+          // With F = Fcur * Fref_inv:
+          // dF_ab/d(x_n)_c = sum_k (dFcur_ak/d(x_n)_c) * Fref_inv[kb]
+          //                = sum_k delta_{ac} * grad[n][k] * Fref_inv[kb]
+          // So only row a=c contributes
+
+          // compute dI/dx for all nodes (3*nodenum values)
+          mjtNum* dIdx = mjSTACKALLOC(d, 3*nodenum, mjtNum);
+          mju_zero(dIdx, 3*nodenum);
+
+          for (int n = 0; n < nodenum; n++) {
+            for (int c = 0; c < 3; c++) {  // component of x_n
+              mjtNum dI = 0;
+              for (int ij = 0; ij < 9; ij++) {
+                int ii = ij / 3;  // row of E/C
+                int jj = ij % 3;  // col of E/C
+
+                // dF_ab/d(x_n)_c = sum_k grad[n][k] * Fref_inv[kb]  (only for a=c)
+                // dC_ij/d(x_n)_c = dF_ci * F_cj + F_ci * dF_cj
+                //                = (sum_k grad[n][k]*Fref_inv[ki]) * F_cj
+                //                + F_ci * (sum_k grad[n][k]*Fref_inv[kj])
+
+                // compute dF_ci = sum_k grad[n][k] * Fref_inv[ki]
+                mjtNum dF_ci = 0;
+                for (int k = 0; k < 3; k++) {
+                  dF_ci += grad[n][k] * Fref_inv[k*3 + ii];
+                }
+                // compute dF_cj = sum_k grad[n][k] * Fref_inv[kj]
+                mjtNum dF_cj = 0;
+                for (int k = 0; k < 3; k++) {
+                  dF_cj += grad[n][k] * Fref_inv[k*3 + jj];
+                }
+
+                mjtNum dC_ij = dF_ci * F[c*3 + jj] + F[c*3 + ii] * dF_cj;
+
+                // dE_ij = 0.5 * dC_ij
+                dI += dIdE[ij] * 0.5 * dC_ij;
+              }
+              dIdx[3*n + c] = dI;
+            }
+          }
+
+          // strain_jac[q] = sum_n sum_c dIdx[3*n+c] * node_jac[(3*n+c)*nv + q]
+          mju_zero(strain_jac, nv);
+          for (int n = 0; n < nodenum; n++) {
+            for (int c = 0; c < 3; c++) {
+              int row = 3*n + c;
+              for (int q = 0; q < nv; q++) {
+                strain_jac[q] += dIdx[row] * node_jac[row*nv + q];
+              }
+            }
+          }
+
+          // add constraint: sparse or dense
+          if (issparse) {
+            // convert dense strain_jac to sparse format
+            mjtNum* sparse_jac = mjSTACKALLOC(d, combined_nnz, mjtNum);
+            for (int k = 0; k < combined_nnz; k++) {
+              sparse_jac[k] = strain_jac[combined_chain[k]];
+            }
+            mj_addConstraint(m, d, sparse_jac, cpos, 0, 0, 1, mjCNSTR_EQUALITY, i,
+                             combined_nnz, combined_chain);
+          } else {
+            mj_addConstraint(m, d, strain_jac, cpos, 0, 0, 1, mjCNSTR_EQUALITY, i, 0, NULL);
+          }
+        }
+      }
+
+      mj_freeStack(d);
+      break;
+    }
+
+  case mjEQ_FLEX:
+    // edge constraint mode: add one constraint per non-rigid edge
+    flex_edgeadr = m->flex_edgeadr[id[0]];
+    flex_edgenum = m->flex_edgenum[id[0]];
+    for (int e=flex_edgeadr; e < flex_edgeadr+flex_edgenum; e++) {
+      // skip rigid
+      if (m->flexedge_rigid[e]) {
+        continue;
+      }
+
+      // position error
+      cpos[0] = d->flexedge_length[e] - m->flexedge_length0[e];
+
+      // add constraint: sparse or dense
+      if (issparse) {
+        mj_addConstraint(m, d, d->flexedge_J+m->flexedge_J_rowadr[e], cpos, 0, 0,
+                          1, mjCNSTR_EQUALITY, i,
+                          m->flexedge_J_rownnz[e],
+                          m->flexedge_J_colind+m->flexedge_J_rowadr[e]);
+      } else {
+        mju_zero(jac[0], nv);  // reuse first row of jac[0]
+        int rowadr = m->flexedge_J_rowadr[e];
+        int rownnz = m->flexedge_J_rownnz[e];
+        for (int k=0; k<rownnz; k++) {
+          jac[0][m->flexedge_J_colind[rowadr+k]] = d->flexedge_J[rowadr+k];
+        }
+        mj_addConstraint(m, d, jac[0], cpos, 0, 0, 1, mjCNSTR_EQUALITY, i, 0, NULL);
+      }
+    }
+    break;
+
+    case mjEQ_FLEXVERT:
+      // add two constraints per vertex
+      flex_vertadr = m->flex_vertadr[id[0]];
+      flex_vertnum = m->flex_vertnum[id[0]];
+      for (int v=flex_vertadr; v < flex_vertadr+flex_vertnum; v++) {
+        for (int j=0; j < 2; j++) {
+          cpos[0] = d->flexvert_length[2*v+j];
+          int row = 2*v+j;
+          if (issparse) {
+            mj_addConstraint(m, d, d->flexvert_J + m->flexvert_J_rowadr[row],
+                             cpos, 0, 0, 1, mjCNSTR_EQUALITY, i,
+                             m->flexvert_J_rownnz[row],
+                             m->flexvert_J_colind + m->flexvert_J_rowadr[row]);
+          } else {
+            mju_zero(jac[0], nv);  // reuse first row of jac[0]
+            int rowadr = m->flexvert_J_rowadr[row];
+            int rownnz = m->flexvert_J_rownnz[row];
+            for (int k=0; k<rownnz; k++) {
+              jac[0][m->flexvert_J_colind[rowadr+k]] = d->flexvert_J[rowadr+k];
+            }
+            mj_addConstraint(m, d, jac[0], cpos, 0, 0, 1, mjCNSTR_EQUALITY, i, 0, NULL);
+          }
         }
       }
       break;
@@ -655,7 +1006,6 @@ void mj_instantiateEquality(const mjModel* m, mjData* d) {
 }
 
 
-
 // frictional dofs and tendons
 void mj_instantiateFriction(const mjModel* m, mjData* d) {
   int nv = m->nv, issparse = mj_isSparse(m);
@@ -666,6 +1016,9 @@ void mj_instantiateFriction(const mjModel* m, mjData* d) {
     return;
   }
 
+  // sleep filtering
+  int sleep_filter = mjENABLED(mjENBL_SLEEP) && d->ntree_awake < m->ntree;
+
   mj_markStack(d);
 
   // allocate Jacobian
@@ -673,21 +1026,29 @@ void mj_instantiateFriction(const mjModel* m, mjData* d) {
 
   // find frictional dofs
   for (int i=0; i < nv; i++) {
-    if (m->dof_frictionloss[i] > 0) {
-      // prepare Jacobian: sparse or dense
-      if (issparse) {
-        jac[0] = 1;
-      } else {
-        mju_zero(jac, nv);
-        jac[i] = 1;
-      }
-
-      // add constraint
-      mj_addConstraint(m, d, jac, 0, 0, m->dof_frictionloss[i],
-                       1, mjCNSTR_FRICTION_DOF, i,
-                       issparse ? 1 : 0,
-                       issparse ? &i : NULL);
+    // no friction loss: skip
+    if (!m->dof_frictionloss[i]) {
+      continue;
     }
+
+    // sleeping tree: skip
+    if (sleep_filter && mj_sleepState(m, d, mjOBJ_DOF, i) == mjS_ASLEEP) {
+      continue;
+    }
+
+    // prepare Jacobian: sparse or dense
+    if (issparse) {
+      jac[0] = 1;
+    } else {
+      mju_zero(jac, nv);
+      jac[i] = 1;
+    }
+
+    // add constraint
+    mj_addConstraint(m, d, jac, 0, 0, m->dof_frictionloss[i],
+                      1, mjCNSTR_FRICTION_DOF, i,
+                      issparse ? 1 : 0,
+                      issparse ? &i : NULL);
   }
 
   // find frictional tendons
@@ -695,11 +1056,17 @@ void mj_instantiateFriction(const mjModel* m, mjData* d) {
     if (m->tendon_frictionloss[i] > 0) {
       int efcadr = d->nefc;
       // add constraint
-      mj_addConstraint(m, d, d->ten_J + (issparse ? d->ten_J_rowadr[i] : i*nv),
-                       0, 0, m->tendon_frictionloss[i],
-                       1, mjCNSTR_FRICTION_TENDON, i,
-                       issparse ? d->ten_J_rownnz[i] : 0,
-                       issparse ? d->ten_J_colind+d->ten_J_rowadr[i] : NULL);
+      if (issparse) {
+        mj_addConstraint(m, d, d->ten_J + m->ten_J_rowadr[i],
+                         0, 0, m->tendon_frictionloss[i],
+                         1, mjCNSTR_FRICTION_TENDON, i,
+                         m->ten_J_rownnz[i],
+                         m->ten_J_colind+m->ten_J_rowadr[i]);
+      } else {
+        mju_sparse2dense(jac, d->ten_J, 1, nv, m->ten_J_rownnz+i, m->ten_J_rowadr+i, m->ten_J_colind);
+        mj_addConstraint(m, d, jac, 0, 0, m->tendon_frictionloss[i],
+                         1, mjCNSTR_FRICTION_TENDON, i, 0, NULL);
+      }
       // set tendon_efcadr
       if (d->tendon_efcadr[i] == -1) {
         d->tendon_efcadr[i] = efcadr;
@@ -711,10 +1078,9 @@ void mj_instantiateFriction(const mjModel* m, mjData* d) {
 }
 
 
-
 // joint and tendon limits
 void mj_instantiateLimit(const mjModel* m, mjData* d) {
-  int side, nv = m->nv, issparse = mj_isSparse(m);
+  int nv = m->nv, issparse = mj_isSparse(m);
   mjtNum margin, value, dist, angleAxis[3];
   mjtNum *jac;
 
@@ -723,6 +1089,9 @@ void mj_instantiateLimit(const mjModel* m, mjData* d) {
     return;
   }
 
+  // sleep filtering
+  int sleep_filter = mjENABLED(mjENBL_SLEEP) && d->ntree_awake < m->ntree;
+
   mj_markStack(d);
 
   // allocate Jacobian
@@ -730,82 +1099,90 @@ void mj_instantiateLimit(const mjModel* m, mjData* d) {
 
   // find joint limits
   for (int i=0; i < m->njnt; i++) {
-    if (m->jnt_limited[i]) {
-      // get margin
-      margin = m->jnt_margin[i];
+    // no limit: skip
+    if (!m->jnt_limited[i]) {
+      continue;
+    }
 
-      // HINGE or SLIDE joint
-      if (m->jnt_type[i] == mjJNT_SLIDE || m->jnt_type[i] == mjJNT_HINGE) {
-        // get joint value
-        value = d->qpos[m->jnt_qposadr[i]];
+    // sleeping tree: skip
+    if (sleep_filter && mj_sleepState(m, d, mjOBJ_JOINT, i) == mjS_ASLEEP) {
+      continue;
+    }
 
-        // process lower and upper limits
-        for (side=-1; side <= 1; side+=2) {
-          // compute distance (negative: penetration)
-          dist = side * (m->jnt_range[2*i+(side+1)/2] - value);
+    // get margin
+    margin = m->jnt_margin[i];
 
-          // detect joint limit
-          if (dist < margin) {
-            // prepare Jacobian: sparse or dense
-            if (issparse) {
-              jac[0] = -(mjtNum)side;
-            } else {
-              mju_zero(jac, nv);
-              jac[m->jnt_dofadr[i]] = -(mjtNum)side;
-            }
+    // HINGE or SLIDE joint
+    if (m->jnt_type[i] == mjJNT_SLIDE || m->jnt_type[i] == mjJNT_HINGE) {
+      // get joint value
+      value = d->qpos[m->jnt_qposadr[i]];
 
-            // add constraint
-            mj_addConstraint(m, d, jac, &dist, &margin, 0,
-                             1, mjCNSTR_LIMIT_JOINT, i,
-                             issparse ? 1 : 0,
-                             issparse ? m->jnt_dofadr+i : NULL);
-          }
-        }
-      }
-
-      // BALL joint
-      else if (m->jnt_type[i] == mjJNT_BALL) {
-        // convert joint quaternion to axis-angle
-        int adr = m->jnt_qposadr[i];
-        mjtNum quat[4] = {d->qpos[adr], d->qpos[adr+1], d->qpos[adr+2], d->qpos[adr+3]};
-        mju_normalize4(quat);
-        mju_quat2Vel(angleAxis, quat, 1);
-
-        // get rotation angle, normalize
-        value = mju_normalize3(angleAxis);
-
-        // compute distance, using max of range (negative: penetration)
-        dist = mju_max(m->jnt_range[2*i], m->jnt_range[2*i+1]) - value;
+      // process lower and upper limits
+      for (int side=-1; side <= 1; side+=2) {
+        // compute distance (negative: penetration)
+        dist = side * (m->jnt_range[2*i+(side+1)/2] - value);
 
         // detect joint limit
         if (dist < margin) {
-          // sparse
+          // prepare Jacobian: sparse or dense
           if (issparse) {
-            // prepare dof index array
-            int chain[3] = {
-              m->jnt_dofadr[i],
-              m->jnt_dofadr[i] + 1,
-              m->jnt_dofadr[i] + 2
-            };
-
-            // prepare Jacobian
-            mju_scl3(jac, angleAxis, -1);
-
-            // add constraint
-            mj_addConstraint(m, d, jac, &dist, &margin, 0,
-                             1, mjCNSTR_LIMIT_JOINT, i, 3, chain);
-          }
-
-          // dense
-          else {
-            // prepare Jacobian
+            jac[0] = -(mjtNum)side;
+          } else {
             mju_zero(jac, nv);
-            mju_scl3(jac + m->jnt_dofadr[i], angleAxis, -1);
-
-            // add constraint
-            mj_addConstraint(m, d, jac, &dist, &margin, 0,
-                             1, mjCNSTR_LIMIT_JOINT, i, 0, 0);
+            jac[m->jnt_dofadr[i]] = -(mjtNum)side;
           }
+
+          // add constraint
+          mj_addConstraint(m, d, jac, &dist, &margin, 0,
+                           1, mjCNSTR_LIMIT_JOINT, i,
+                           issparse ? 1 : 0,
+                           issparse ? m->jnt_dofadr+i : NULL);
+        }
+      }
+    }
+
+    // BALL joint
+    else if (m->jnt_type[i] == mjJNT_BALL) {
+      // convert joint quaternion to axis-angle
+      int adr = m->jnt_qposadr[i];
+      mjtNum quat[4] = {d->qpos[adr], d->qpos[adr+1], d->qpos[adr+2], d->qpos[adr+3]};
+      mju_normalize4(quat);
+      mju_quat2Vel(angleAxis, quat, 1);
+
+      // get rotation angle, normalize
+      value = mju_normalize3(angleAxis);
+
+      // compute distance, using max of range (negative: penetration)
+      dist = mju_max(m->jnt_range[2*i], m->jnt_range[2*i+1]) - value;
+
+      // detect joint limit
+      if (dist < margin) {
+        // sparse
+        if (issparse) {
+          // prepare dof index array
+          int chain[3] = {
+            m->jnt_dofadr[i] + 0,
+            m->jnt_dofadr[i] + 1,
+            m->jnt_dofadr[i] + 2
+          };
+
+          // prepare Jacobian
+          mju_scl3(jac, angleAxis, -1);
+
+          // add constraint
+          mj_addConstraint(m, d, jac, &dist, &margin, 0,
+                           1, mjCNSTR_LIMIT_JOINT, i, 3, chain);
+        }
+
+        // dense
+        else {
+          // prepare Jacobian
+          mju_zero(jac, nv);
+          mju_scl3(jac + m->jnt_dofadr[i], angleAxis, -1);
+
+          // add constraint
+          mj_addConstraint(m, d, jac, &dist, &margin, 0,
+                           1, mjCNSTR_LIMIT_JOINT, i, 0, 0);
         }
       }
     }
@@ -819,25 +1196,26 @@ void mj_instantiateLimit(const mjModel* m, mjData* d) {
       margin = m->tendon_margin[i];
 
       // process lower and upper limits
-      for (side=-1; side <= 1; side+=2) {
+      for (int side=-1; side <= 1; side+=2) {
         // compute distance (negative: penetration)
         dist = side * (m->tendon_range[2*i+(side+1)/2] - value);
 
         // detect tendon limit
         if (dist < margin) {
-          // prepare Jacobian: sparse or dense
-          if (issparse) {
-            mju_scl(jac, d->ten_J+d->ten_J_rowadr[i], -side, d->ten_J_rownnz[i]);
-          } else {
-            mju_scl(jac, d->ten_J+i*nv, -side, nv);
-          }
-
-          // add constraint
+          // prepare Jacobian
           int efcadr = d->nefc;
-          mj_addConstraint(m, d, jac, &dist, &margin, 0,
-                           1, mjCNSTR_LIMIT_TENDON, i,
-                           issparse ? d->ten_J_rownnz[i] : 0,
-                           issparse ? d->ten_J_colind+d->ten_J_rowadr[i] : NULL);
+          if (issparse) {
+            mju_scl(jac, d->ten_J+m->ten_J_rowadr[i], -side, m->ten_J_rownnz[i]);
+            mj_addConstraint(m, d, jac, &dist, &margin, 0,
+                             1, mjCNSTR_LIMIT_TENDON, i,
+                             m->ten_J_rownnz[i],
+                             m->ten_J_colind+m->ten_J_rowadr[i]);
+          } else {
+            mju_sparse2dense(jac, d->ten_J, 1, nv, m->ten_J_rownnz+i, m->ten_J_rowadr+i, m->ten_J_colind);
+            mju_scl(jac, jac, -side, nv);
+            mj_addConstraint(m, d, jac, &dist, &margin, 0,
+                             1, mjCNSTR_LIMIT_TENDON, i, 0, NULL);
+          }
           // set tendon_efcadr
           if (d->tendon_efcadr[i] == -1) {
             d->tendon_efcadr[i] = efcadr;
@@ -849,7 +1227,6 @@ void mj_instantiateLimit(const mjModel* m, mjData* d) {
 
   mj_freeStack(d);
 }
-
 
 
 // compute Jacobian for contact, return number of DOFs affected
@@ -871,10 +1248,10 @@ int mj_contactJacobian(const mjModel* m, mjData* d, const mjContact* con, int di
     // compute Jacobian differences
     if (dim > 3) {
       return mj_jacDifPair(m, d, chain, bid[0], bid[1], con->pos, con->pos,
-                           jac1p, jac2p, jacdifp, jac1r, jac2r, jacdifr);
+                           jac1p, jac2p, jacdifp, jac1r, jac2r, jacdifr, mj_isSparse(m));
     } else {
       return mj_jacDifPair(m, d, chain, bid[0], bid[1], con->pos, con->pos,
-                           jac1p, jac2p, jacdifp, NULL, NULL, NULL);
+                           jac1p, jac2p, jacdifp, NULL, NULL, NULL, mj_isSparse(m));
     }
   }
 
@@ -882,13 +1259,9 @@ int mj_contactJacobian(const mjModel* m, mjData* d, const mjContact* con, int di
   else {
     // get bodies and weights
     int nb = 0;
-    int bid[64];
-    mjtNum bweight[64];
+    int bid[729];  // 729 = 27*27
+    mjtNum bweight[729];
     for (int side=0; side < 2; side++) {
-      int nw = 0;
-      int vid[4];
-      mjtNum bw[4];
-
       // geom
       if (con->geom[side] >= 0) {
         bid[nb] = m->geom_bodyid[con->geom[side]];
@@ -896,33 +1269,39 @@ int mj_contactJacobian(const mjModel* m, mjData* d, const mjContact* con, int di
         nb++;
       }
 
-      // flex vert
-      else if (con->vert[side] >= 0) {
-        vid[0] = m->flex_vertadr[con->flex[side]] + con->vert[side];
-        bw[0] = side ? +1 : -1;
-        nw = 1;
-      }
-
-      // flex elem
+      // flex
       else {
-        nw = mj_elemBodyWeight(m, d, con->flex[side], con->elem[side],
-                                con->vert[1-side], con->pos, vid, bw);
+        int nw = 0;
+        int vid[4];
+        mjtNum vweight[4];
 
-        // negative sign for first side of contact
-        if (side == 0) {
-          mju_scl(bw, bw, -1, nw);
+        // vert
+        if (con->vert[side] >= 0) {
+          vid[0] = m->flex_vertadr[con->flex[side]] + con->vert[side];
+          vweight[0] = side ? +1 : -1;
+          nw = 1;
         }
-      }
 
-      // get body or node ids and weights
-      for (int k=0; k < nw; k++) {
+        // elem
+        else {
+          nw = mj_elemBodyWeight(m, d, con->flex[side], con->elem[side],
+                                con->vert[1-side], con->pos, vid, vweight);
+
+          // negative sign for first side of contact
+          if (side == 0) {
+            mju_scl(vweight, vweight, -1, nw);
+          }
+        }
+
+        // get body or node ids and weights
         if (m->flex_interp[con->flex[side]] == 0) {
-          bid[nb] = m->flex_vertbodyid[vid[k]];
-          bweight[nb] = bw[k];
-          nb++;
+          for (int k=0; k < nw; k++) {
+            bid[nb] = m->flex_vertbodyid[vid[k]];
+            bweight[nb] = vweight[k];
+            nb++;
+          }
         } else {
-          nb += mj_vertBodyWeight(m, d, con->flex[side], vid[k],
-                                  con->pos, bid+nb, bweight+nb, bw[k]);
+          nb += mj_vertBodyWeight(m, d, con->flex[side], vid, bid+nb, bweight+nb, vweight, nw);
         }
       }
     }
@@ -931,6 +1310,7 @@ int mj_contactJacobian(const mjModel* m, mjData* d, const mjContact* con, int di
     return mj_jacSum(m, d, chain, nb, bid, bweight, con->pos, jacdif, dim > 3);
   }
 }
+
 
 // frictionless and frictional contacts
 void mj_instantiateContact(const mjModel* m, mjData* d) {
@@ -1033,7 +1413,6 @@ void mj_instantiateContact(const mjModel* m, mjData* d) {
 }
 
 
-
 //------------------------ compute constraint parameters -------------------------------------------
 
 // compute diagApprox
@@ -1112,8 +1491,43 @@ void mj_diagApprox(const mjModel* m, mjData* d) {
         i--;
         break;
 
+      case mjEQ_FLEXVERT:
+        // process all vertices for this flex
+        f = m->eq_obj1id[id];
+        int vertadr = m->flex_vertadr[f];
+        int vertnum = m->flex_vertnum[f];
+        for (int v=vertadr; v<vertadr+vertnum; v++) {
+          int bodyid = m->flex_vertbodyid[v];
+          dA[i++] = m->body_invweight0[2*bodyid];
+          dA[i++] = m->body_invweight0[2*bodyid];
+        }
+
+        // adjust constraint counter
+        i--;
+        break;
+
+      case mjEQ_FLEXSTRAIN: {
+        // strain constraints: 24 constraints, use average node inv weight
+        int flex_id = m->eq_obj1id[id];
+        int nodenum = m->flex_nodenum[flex_id];
+        int nstart = m->flex_nodeadr[flex_id];
+        mjtNum avg_invweight = 0;
+        for (int n = 0; n < nodenum; n++) {
+          int bodyid = m->flex_nodebodyid[nstart + n];
+          avg_invweight += m->body_invweight0[2*bodyid];
+        }
+        avg_invweight /= nodenum;
+        for (int c = 0; c < 24; c++) {
+          dA[i++] = avg_invweight;
+        }
+
+        // adjust constraint counter
+        i--;
+        break;
+      }
+
       default:
-        mjERROR("unknown constraint type type %d", d->efc_type[i]);    // SHOULD NOT OCCUR
+        mjERROR("unknown constraint type %d", d->efc_type[i]);    // SHOULD NOT OCCUR
       }
       break;
 
@@ -1141,8 +1555,8 @@ void mj_diagApprox(const mjModel* m, mjData* d) {
       tran = rot = 0;
       for (int side=0; side < 2; side++) {
         // get bodies and weights
-        int nb = 0, bid[32], vid[4], nw = 0;
-        mjtNum bweight[32], bw[4];
+        int nb = 0, bid[729];
+        mjtNum bweight[729];
 
         // geom
         if (con->geom[side] >= 0) {
@@ -1151,28 +1565,34 @@ void mj_diagApprox(const mjModel* m, mjData* d) {
           nb = 1;
         }
 
-        // flex vert
-        else if (con->vert[side] >= 0) {
-          vid[0] = m->flex_vertadr[con->flex[side]] + con->vert[side];
-          bw[0] = 1;
-          nw = 1;
-        }
-
-        // flex elem
+        // flex
         else {
-          nw = mj_elemBodyWeight(m, d, con->flex[side], con->elem[side],
-                                 con->vert[1-side], con->pos, vid, bw);
-        }
+          int nw = 0;
+          int vid[4];
+          mjtNum vweight[4];
 
-        // get body or node ids and weights
-        for (int k=0; k < nw; k++) {
+          // vert
+          if (con->vert[side] >= 0) {
+            vid[0] = m->flex_vertadr[con->flex[side]] + con->vert[side];
+            vweight[0] = 1;
+            nw = 1;
+          }
+
+          // elem
+          else {
+            nw = mj_elemBodyWeight(m, d, con->flex[side], con->elem[side],
+                                  con->vert[1-side], con->pos, vid, vweight);
+          }
+
+          // convert verted ids and weights to body ids and weights
           if (m->flex_interp[con->flex[side]] == 0) {
-            bid[k] = m->flex_vertbodyid[vid[k]];
-            bweight[k] = bw[k];
-            nb++;
+            for (int k=0; k < nw; k++) {
+              bid[k] = m->flex_vertbodyid[vid[k]];
+              bweight[k] = vweight[k];
+              nb++;
+            }
           } else {
-            nb = mj_vertBodyWeight(m, d, con->flex[side], vid[k],
-                                   con->pos, bid, bweight, bw[k]);
+            nb += mj_vertBodyWeight(m, d, con->flex[side], vid, bid, bweight, vweight, nw);
           }
         }
 
@@ -1211,7 +1631,6 @@ void mj_diagApprox(const mjModel* m, mjData* d) {
     }
   }
 }
-
 
 
 // get solref, solimp for specified constraint
@@ -1289,7 +1708,6 @@ static void getsolparam(const mjModel* m, const mjData* d, int i,
 }
 
 
-
 // get pos and dim for specified constraint
 static void getposdim(const mjModel* m, const mjData* d, int i, mjtNum* pos, int* dim) {
   // get id of constraint-related object
@@ -1325,7 +1743,6 @@ static void getposdim(const mjModel* m, const mjData* d, int i, mjtNum* pos, int
 }
 
 
-
 // return a to the power of b, quick return for powers 1 and 2
 // solimp[4] == 2 is the default, so these branches are common
 static mjtNum power(mjtNum a, mjtNum b) {
@@ -1336,7 +1753,6 @@ static mjtNum power(mjtNum a, mjtNum b) {
   }
   return mju_pow(a, b);
 }
-
 
 
 // compute impedance and derivative for one constraint
@@ -1391,7 +1807,6 @@ static void getimpedance(const mjtNum* solimp, mjtNum pos, mjtNum margin,
 }
 
 
-
 // compute efc_R, efc_D, efc_KBIP, adjust efc_diagApprox
 void mj_makeImpedance(const mjModel* m, mjData* d) {
   int dim, nefc = d->nefc;
@@ -1427,21 +1842,21 @@ void mj_makeImpedance(const mjModel* m, mjData* d) {
         KBIP[4*(i+j)] = 0;
       }
 
-      // standard: K = 1 / (dmax^2 * timeconst^2 * dampratio^2)
+      // standard: K = 1 / (d_width^2 * timeconst^2 * dampratio^2)
       else if (ref[0] > 0)
         KBIP[4*(i+j)] = 1 / mju_max(mjMINVAL, solimp[1]*solimp[1] * ref[0]*ref[0] * ref[1]*ref[1]);
 
-      // direct: K = -solref[0] / dmax^2
+      // direct: K = -solref[0] / d_width^2
       else {
         KBIP[4*(i+j)] = -ref[0] / mju_max(mjMINVAL, solimp[1]*solimp[1]);
       }
 
-      // standard: B = 2 / (dmax*timeconst)
+      // standard: B = 2 / (d_width*timeconst)
       if (ref[1] > 0) {
         KBIP[4*(i+j)+1] = 2 / mju_max(mjMINVAL, solimp[1]*ref[0]);
       }
 
-      // direct: B = -solref[1] / dmax
+      // direct: B = -solref[1] / d_width
       else {
         KBIP[4*(i+j)+1] = -ref[1] / mju_max(mjMINVAL, solimp[1]);
       }
@@ -1510,7 +1925,6 @@ void mj_makeImpedance(const mjModel* m, mjData* d) {
 }
 
 
-
 //------------------------------------- constraint counting ----------------------------------------
 
 // count the non-zero columns in the Jacobian difference of two bodies
@@ -1524,12 +1938,11 @@ static int mj_jacDifPairCount(const mjModel* m, int* chain,
     if (m->body_simple[b1] && m->body_simple[b2]) {
       return mj_mergeChainSimple(m, chain, b1, b2);
     }
-    return mj_mergeChain(m, chain, b1, b2);
+    return mj_mergeChain(m, chain, b1, b2, 0);
   }
 
   return m->nv;
 }
-
 
 
 // count the non-zero columns of the Jacobian returned by mj_jacSum
@@ -1564,7 +1977,6 @@ static int mj_jacSumCount(const mjModel* m, mjData* d, int* chain,
 }
 
 
-
 // return number of constraint non-zeros, handle dense and dof-less cases
 static inline int mj_addConstraintCount(const mjModel* m, int size, int NV) {
   // over count for dense allocation
@@ -1575,19 +1987,21 @@ static inline int mj_addConstraintCount(const mjModel* m, int size, int NV) {
 }
 
 
-
 // count equality constraints, count Jacobian nonzeros if nnz is not NULL
 static int mj_ne(const mjModel* m, mjData* d, int* nnz) {
   int ne = 0, nnze = 0;
   int nv = m->nv, neq = m->neq;
   int id[2], size, NV, NV2, *chain = NULL, *chain2 = NULL;
   int issparse = (nnz != NULL);
-  int flex_edgeadr, flex_edgenum;
+  int flex_edgeadr, flex_edgenum, flex_vertadr, flex_vertnum;
 
   // disabled or no equality constraints: return
   if (mjDISABLED(mjDSBL_EQUALITY) || m->nemax == 0) {
     return 0;
   }
+
+  // sleep filtering
+  int sleep_filter = mjENABLED(mjENBL_SLEEP) && d->ntree_awake < m->ntree;
 
   mj_markStack(d);
 
@@ -1598,109 +2012,159 @@ static int mj_ne(const mjModel* m, mjData* d, int* nnz) {
 
   // find active equality constraints
   for (int i=0; i < neq; i++) {
-    if (d->eq_active[i]) {
-      id[0] = m->eq_obj1id[i];
-      id[1] = m->eq_obj2id[i];
-      size = 0;
-      NV = 0;
-      NV2 = 0;
+    // skip inactive
+    if (!d->eq_active[i]) {
+      continue;
+    }
 
-      // process according to type
-      switch ((mjtEq) m->eq_type[i]) {
-      case mjEQ_CONNECT:
-        size = 3;
-        if (!nnz) {
-          break;
-        }
+    // skip sleeping
+    if (sleep_filter && mj_sleepState(m, d, mjOBJ_EQUALITY, i) == mjS_ASLEEP) {
+      continue;
+    }
 
-        // get body ids if using site semantics
-        if (m->eq_objtype[i] == mjOBJ_SITE) {
-          id[0] = m->site_bodyid[id[0]];
-          id[1] = m->site_bodyid[id[1]];
-        }
+    id[0] = m->eq_obj1id[i];
+    id[1] = m->eq_obj2id[i];
+    size = 0;
+    NV = 0;
+    NV2 = 0;
 
-        NV = mj_jacDifPairCount(m, chain, id[1], id[0], issparse);
+    // process according to type
+    switch ((mjtEq) m->eq_type[i]) {
+    case mjEQ_CONNECT:
+      size = 3;
+      if (!nnz) {
         break;
-
-      case mjEQ_WELD:
-        size = 6;
-        if (!nnz) {
-          break;
-        }
-
-        // get body ids if using site semantics
-        if (m->eq_objtype[i] == mjOBJ_SITE) {
-          id[0] = m->site_bodyid[id[0]];
-          id[1] = m->site_bodyid[id[1]];
-        }
-
-        NV = mj_jacDifPairCount(m, chain, id[1], id[0], issparse);
-        break;
-
-      case mjEQ_JOINT:
-      case mjEQ_TENDON:
-        size = 1;
-        if (!nnz) {
-          break;
-        }
-
-        for (int j=0; j < 1+(id[1] >= 0); j++) {
-          if (m->eq_type[i] == mjEQ_JOINT) {
-            if (!j) {
-              NV = 1;
-              chain[0] = m->jnt_dofadr[id[j]];
-            } else {
-              NV2 = 1;
-              chain2[0] = m->jnt_dofadr[id[j]];
-            }
-          } else {
-            if (!j) {
-              NV = d->ten_J_rownnz[id[j]];
-              mju_copyInt(chain, d->ten_J_colind+d->ten_J_rowadr[id[j]], NV);
-            } else {
-              NV2 = d->ten_J_rownnz[id[j]];
-              mju_copyInt(chain2, d->ten_J_colind+d->ten_J_rowadr[id[j]], NV2);
-            }
-          }
-        }
-
-        if (id[1] >= 0) {
-          NV = mju_combineSparseCount(NV, NV2, chain, chain2);
-        }
-        break;
-
-      case mjEQ_FLEX:
-        flex_edgeadr = m->flex_edgeadr[id[0]];
-        flex_edgenum = m->flex_edgenum[id[0]];
-
-        // init with all edges, subract rigid later
-        size = flex_edgenum;
-
-        // process edges of this flex
-        for (int e=flex_edgeadr; e < flex_edgeadr+flex_edgenum; e++) {
-          // rigid: reduce size and skip
-          if (m->flexedge_rigid[e]) {
-            size--;
-            continue;
-          }
-
-          // accumulate NV if needed
-          if (nnz) {
-            int b1 = m->flex_vertbodyid[m->flex_vertadr[id[0]] + m->flex_edge[2*e]];
-            int b2 = m->flex_vertbodyid[m->flex_vertadr[id[0]] + m->flex_edge[2*e+1]];
-            NV += mj_jacDifPairCount(m, chain, b1, b2, issparse);
-          }
-        }
-        break;
-
-      default:
-        // might occur in case of the now-removed distance equality constraint
-        mjERROR("unknown constraint type type %d", m->eq_type[i]);    // SHOULD NOT OCCUR
       }
 
-      // accumulate counts; flex NV already accumulated
-      ne += mj_addConstraintCount(m, size, NV);
-      nnze += (m->eq_type[i] == mjEQ_FLEX) ? NV : size*NV;
+      // get body ids if using site semantics
+      if (m->eq_objtype[i] == mjOBJ_SITE) {
+        id[0] = m->site_bodyid[id[0]];
+        id[1] = m->site_bodyid[id[1]];
+      }
+
+      NV = mj_jacDifPairCount(m, chain, id[1], id[0], issparse);
+      break;
+
+    case mjEQ_WELD:
+      size = 6;
+      if (!nnz) {
+        break;
+      }
+
+      // get body ids if using site semantics
+      if (m->eq_objtype[i] == mjOBJ_SITE) {
+        id[0] = m->site_bodyid[id[0]];
+        id[1] = m->site_bodyid[id[1]];
+      }
+
+      NV = mj_jacDifPairCount(m, chain, id[1], id[0], issparse);
+      break;
+
+    case mjEQ_JOINT:
+    case mjEQ_TENDON:
+      size = 1;
+      if (!nnz) {
+        break;
+      }
+
+      for (int j=0; j < 1+(id[1] >= 0); j++) {
+        if (m->eq_type[i] == mjEQ_JOINT) {
+          if (!j) {
+            NV = 1;
+            chain[0] = m->jnt_dofadr[id[j]];
+          } else {
+            NV2 = 1;
+            chain2[0] = m->jnt_dofadr[id[j]];
+          }
+        } else {
+          if (!j) {
+            NV = m->ten_J_rownnz[id[j]];
+            mju_copyInt(chain, m->ten_J_colind+m->ten_J_rowadr[id[j]], NV);
+          } else {
+            NV2 = m->ten_J_rownnz[id[j]];
+            mju_copyInt(chain2, m->ten_J_colind+m->ten_J_rowadr[id[j]], NV2);
+          }
+        }
+      }
+
+      if (id[1] >= 0) {
+        NV = mju_combineSparseCount(NV, NV2, chain, chain2);
+      }
+      break;
+
+    case mjEQ_FLEX:
+      flex_edgeadr = m->flex_edgeadr[id[0]];
+      flex_edgenum = m->flex_edgenum[id[0]];
+
+      // init with all edges, subtract rigid later
+      size = flex_edgenum;
+
+      // process edges of this flex
+      for (int e=flex_edgeadr; e < flex_edgeadr+flex_edgenum; e++) {
+        // rigid: reduce size and skip
+        if (m->flexedge_rigid[e]) {
+          size--;
+          continue;
+        }
+
+        // accumulate NV if needed
+        if (nnz) {
+          int b1 = m->flex_vertbodyid[m->flex_vertadr[id[0]] + m->flex_edge[2*e]];
+          int b2 = m->flex_vertbodyid[m->flex_vertadr[id[0]] + m->flex_edge[2*e+1]];
+          NV += mj_jacDifPairCount(m, chain, b1, b2, issparse);
+        }
+      }
+      break;
+
+    case mjEQ_FLEXVERT:
+      flex_vertadr = m->flex_vertadr[id[0]];
+      flex_vertnum = m->flex_vertnum[id[0]];
+      size = 2 * flex_vertnum;
+      if (nnz) {
+        for (int v=flex_vertadr; v < flex_vertadr+flex_vertnum; v++) {
+          NV += m->flexvert_J_rownnz[2*v+0];
+          NV += m->flexvert_J_rownnz[2*v+1];
+        }
+      }
+      break;
+
+    case mjEQ_FLEXSTRAIN: {
+      // strain constraints: 3 invariants × ngauss Gauss points
+      // skip if not interpolated (order == 0 or no nodes)
+      int order = m->flex_interp[id[0]];
+      int nodenum = m->flex_nodenum[id[0]];
+      if (!order || !nodenum) {
+        break;
+      }
+      int nquad = order + 1;  // 2 for order=1, 3 for order=2
+      int ngauss = nquad * nquad * nquad;  // 8 or 27
+      size = 3 * ngauss;  // 24 or 81
+
+      if (nnz) {
+        // NV is sum of all node Jacobians
+        int nstart = m->flex_nodeadr[id[0]];
+        for (int n = 0; n < nodenum; n++) {
+          int bodyid = m->flex_nodebodyid[nstart + n];
+          NV += mj_bodyChain(m, bodyid, chain);
+        }
+        // each constraint row shares this NV
+        NV = size * NV;
+      }
+      break;
+    }
+
+    default:
+      // might occur in case of the now-removed distance equality constraint
+      mjERROR("unknown constraint type %d", m->eq_type[i]);    // SHOULD NOT OCCUR
+    }
+
+    // accumulate counts; flex NV already accumulated
+    ne += mj_addConstraintCount(m, size, NV);
+    if (m->eq_type[i] == mjEQ_FLEX || m->eq_type[i] == mjEQ_FLEXVERT ||
+        m->eq_type[i] == mjEQ_FLEXSTRAIN) {
+      nnze += NV;
+    } else {
+      nnze += size*NV;
     }
   }
 
@@ -1713,7 +2177,6 @@ static int mj_ne(const mjModel* m, mjData* d, int* nnz) {
 }
 
 
-
 // count frictional constraints, count Jacobian nonzeros if nnz is not NULL
 static int mj_nf(const mjModel* m, const mjData* d, int *nnz) {
   int nf = 0;
@@ -1723,23 +2186,33 @@ static int mj_nf(const mjModel* m, const mjData* d, int *nnz) {
     return 0;
   }
 
+  // sleep filtering
+  int sleep_filter = mjENABLED(mjENBL_SLEEP) && d->ntree_awake < m->ntree;
+
   for (int i=0; i < nv; i++) {
-    if (m->dof_frictionloss[i] > 0) {
-      nf += mj_addConstraintCount(m, 1, 1);
-      if (nnz) *nnz += 1;
+    // no friction loss: skip
+    if (!m->dof_frictionloss[i]) {
+      continue;
     }
+
+    // sleeping tree: skip
+    if (sleep_filter && !d->tree_awake[m->dof_treeid[i]]) {
+      continue;
+    }
+
+    nf += mj_addConstraintCount(m, 1, 1);
+    if (nnz) *nnz += 1;
   }
 
   for (int i=0; i < ntendon; i++) {
     if (m->tendon_frictionloss[i] > 0) {
-      nf += mj_addConstraintCount(m, 1, d->ten_J_rownnz[i]);
-      if (nnz) *nnz += d->ten_J_rownnz[i];
+      nf += mj_addConstraintCount(m, 1, m->ten_J_rownnz[i]);
+      if (nnz) *nnz += m->ten_J_rownnz[i];
     }
   }
 
   return nf;
 }
-
 
 
 // count limit constraints, count Jacobian nonzeros if nnz is not NULL
@@ -1754,15 +2227,22 @@ static int mj_nl(const mjModel* m, const mjData* d, int *nnz) {
     return 0;
   }
 
+  // sleep filtering
+  int sleep_filter = mjENABLED(mjENBL_SLEEP) && d->ntree_awake < m->ntree;
 
   for (int i=0; i < m->njnt; i++) {
     if (!m->jnt_limited[i]) {
       continue;
     }
 
+    // sleeping tree: skip
+    if (sleep_filter && !d->tree_awake[m->dof_treeid[m->jnt_dofadr[i]]]) {
+      continue;
+    }
+
     margin = m->jnt_margin[i];
 
-    // slider and hinge joint limits can be bilateral, check both sides
+    // SLIDE and HINGE joint limits can be bilateral, check both sides
     if (m->jnt_type[i] == mjJNT_SLIDE || m->jnt_type[i] == mjJNT_HINGE) {
       value = d->qpos[m->jnt_qposadr[i]];
       for (side=-1; side <= 1; side+=2) {
@@ -1773,6 +2253,8 @@ static int mj_nl(const mjModel* m, const mjData* d, int *nnz) {
         }
       }
     }
+
+    // BALL joint limits are always unilateral
     else if (m->jnt_type[i] == mjJNT_BALL) {
       mjtNum angleAxis[3];
       int adr = m->jnt_qposadr[i];
@@ -1788,25 +2270,17 @@ static int mj_nl(const mjModel* m, const mjData* d, int *nnz) {
     }
   }
 
+  // tendon limits
   for (int i=0; i < ntendon; i++) {
-    if (m->tendon_limited[i]) {
-      value = d->ten_length[i];
-      margin = m->tendon_margin[i];
-
-      // tendon limits can be bilateral, check both sides
-      for (side=-1; side <= 1; side+=2) {
-        dist = side * (m->tendon_range[2*i+(side+1)/2] - value);
-        if (dist < margin) {
-          nl += mj_addConstraintCount(m, 1, d->ten_J_rownnz[i]);
-          if (nnz) *nnz += d->ten_J_rownnz[i];
-        }
-      }
+    int count = tendonLimit(m, d->ten_length, i);
+    for (int j = 0; j < count; j++) {
+      nl += mj_addConstraintCount(m, 1, m->ten_J_rownnz[i]);
+      if (nnz) *nnz += m->ten_J_rownnz[i];
     }
   }
 
   return nl;
 }
-
 
 
 // count contact constraints, count Jacobian nonzeros if nnz is not NULL
@@ -1817,6 +2291,9 @@ static int mj_nc(const mjModel* m, mjData* d, int* nnz) {
   if (mjDISABLED(mjDSBL_CONTACT) || !ncon) {
     return 0;
   }
+
+  // sleep filtering
+  int sleep_filter = mjENABLED(mjENBL_SLEEP) && d->ntree_awake < m->ntree;
 
   mj_markStack(d);
   int *chain = mjSTACKALLOC(d, m->nv, int);
@@ -1836,43 +2313,67 @@ static int mj_nc(const mjModel* m, mjData* d, int* nnz) {
       continue;
     }
 
+    // check for contact with sleeping tree; SHOULD NOT OCCUR
+    if (sleep_filter) {
+      int g1 = con->geom[0];
+      int g2 = con->geom[1];
+      if (g1 >= 0 && g2 >= 0) {
+        int b1 = m->body_weldid[m->geom_bodyid[g1]];
+        int b2 = m->body_weldid[m->geom_bodyid[g2]];
+        int asleep1 = d->body_awake[b1] == mjS_ASLEEP;
+        int asleep2 = d->body_awake[b2] == mjS_ASLEEP;
+        if (asleep1 || asleep2) {
+          mjERROR("contact %d involves sleeping geom %d", i, asleep1 ? g1 : g2);
+        }
+      }
+    }
+
     // compute NV only if nnz requested
     int NV = 0;
     if (nnz) {
       // get bodies
-      int nb = 0, bid[64];
+      int nb = 0, bid[729];
       for (int side=0; side < 2; side++) {
-        int nw = 0;
-        int vid[4];
-
         // geom
         if (con->geom[side] >= 0) {
           bid[nb++] = m->geom_bodyid[con->geom[side]];
         }
 
-        // flex vert
-        else if (con->vert[side] >= 0) {
-          vid[nw++] = m->flex_vertadr[con->flex[side]] + con->vert[side];
-        }
-
-        // flex elem
+        // flex
         else {
-          int f = con->flex[side];
-          int fdim = m->flex_dim[f];
-          const int* edata = m->flex_elem + m->flex_elemdataadr[f] + con->elem[side]*(fdim+1);
-          for (int k=0; k <= fdim; k++) {
-            vid[nw++] = m->flex_vertadr[f] + edata[k];
-          }
-        }
+          int nw = 0;
+          int vid[4];
+          mjtNum vweight[4];
 
-        // get body or node ids and weights
-        for (int k=0; k < nw; k++) {
+          // flex vert
+          if (con->vert[side] >= 0) {
+            vid[nw++] = m->flex_vertadr[con->flex[side]] + con->vert[side];
+            vweight[0] = 1;
+          }
+
+          // flex elem
+          else {
+            int f = con->flex[side];
+            int fdim = m->flex_dim[f];
+            const int* edata = m->flex_elem + m->flex_elemdataadr[f] + con->elem[side]*(fdim+1);
+            for (int k=0; k <= fdim; k++) {
+              vid[nw++] = m->flex_vertadr[f] + edata[k];
+            }
+
+            if (m->flex_interp[f]) {
+              nw = mj_elemBodyWeight(m, d, con->flex[side], con->elem[side],
+                                    con->vert[1-side], con->pos, vid, vweight);
+            }
+          }
+
+          // get body or node ids and weights
           if (m->flex_interp[con->flex[side]] == 0) {
-            bid[nb] = m->flex_vertbodyid[vid[k]];
-            nb++;
+            for (int k=0; k < nw; k++) {
+              bid[nb] = m->flex_vertbodyid[vid[k]];
+              nb++;
+            }
           } else {
-            nb += mj_vertBodyWeight(m, d, con->flex[side], vid[k],
-                                    con->pos, bid+nb, NULL, 0);
+            nb += mj_vertBodyWeight(m, d, con->flex[side], vid, bid+nb, NULL, vweight, nw);
           }
         }
       }
@@ -1907,7 +2408,6 @@ static int mj_nc(const mjModel* m, mjData* d, int* nnz) {
 }
 
 
-
 //---------------------------- top-level API for constraint construction ---------------------------
 
 // driver: call all functions above
@@ -1937,12 +2437,9 @@ void mj_makeConstraint(const mjModel* m, mjData* d) {
   }
 
   // clear tendon_efcadr
-  for (int i=0; i < m->ntendon; i++) {
-    d->tendon_efcadr[i] = -1;
-  }
+  mju_fillInt(d->tendon_efcadr, -1, m->ntendon);
 
-  // reset nefc for the instantiation functions,
-  // and instantiate all elements of Jacobian
+  // reset nefc for the instantiation functions, instantiate all elements of Jacobian
   d->nefc = 0;
   mj_instantiateEquality(m, d);
   mj_instantiateFriction(m, d);
@@ -2011,7 +2508,6 @@ void mj_makeConstraint(const mjModel* m, mjData* d) {
 }
 
 
-
 // compute efc_AR
 void mj_projectConstraint(const mjModel* m, mjData* d) {
   int nefc = d->nefc, nv = m->nv;
@@ -2043,9 +2539,7 @@ void mj_projectConstraint(const mjModel* m, mjData* d) {
 
     // markers for merged dofs, initialized to -1
     int* marker = mjSTACKALLOC(d, nv, int);
-    for (int i=0; i < nv; i++) {
-      marker[i] = -1;
-    }
+    mju_fillInt(marker, -1, nv);
 
     B_rowadr[0] = 0;
     for (int r=0; r < nefc; r++) {
@@ -2249,7 +2743,6 @@ void mj_projectConstraint(const mjModel* m, mjData* d) {
 }
 
 
-
 // compute efc_vel, efc_aref
 void mj_referenceConstraint(const mjModel* m, mjData* d) {
   int nefc = d->nefc;
@@ -2264,7 +2757,6 @@ void mj_referenceConstraint(const mjModel* m, mjData* d) {
                      -KBIP[4*i]*KBIP[4*i+2]*(d->efc_pos[i]-d->efc_margin[i]);
   }
 }
-
 
 
 //---------------------------- update constraint state ---------------------------------------------
@@ -2465,7 +2957,6 @@ void mj_constraintUpdate_impl(int ne, int nf, int nefc,
     *cost = s;
   }
 }
-
 
 
 // compute efc_state, efc_force, qfrc_constraint

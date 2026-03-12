@@ -99,7 +99,7 @@ void mju_writeLog(const char* type, const char* msg) {
 
 #if defined(_POSIX_C_SOURCE) || defined(__APPLE__) || defined(__STDC_VERSION_TIME_H__) || defined(__EMSCRIPTEN__)
     localtime_r(&rawtime, &timeinfo);
-#elif _MSC_VER
+#elif defined(_WIN32)
     localtime_s(&timeinfo, &rawtime);
 #elif __STDC_LIB_EXT1__
     localtime_s(&rawtime, &timeinfo);
@@ -112,7 +112,6 @@ void mju_writeLog(const char* type, const char* msg) {
     fclose(fp);
   }
 }
-
 
 
 void mju_error_raw(const char* msg) {
@@ -131,14 +130,12 @@ void mju_error_raw(const char* msg) {
 }
 
 
-
 void mju_error_v(const char* msg, va_list args) {
   // Format msg into errmsg
   char errmsg[1024];
   vsnprintf(errmsg, mjSIZEOFARRAY(errmsg), msg, args);
   mju_error_raw(errmsg);
 }
-
 
 
 // write message to logfile and console, pause and exit
@@ -148,7 +145,6 @@ void mju_error(const char* msg, ...) {
   mju_error_v(msg, args);
   va_end(args);
 }
-
 
 
 // write message to logfile and console
@@ -197,7 +193,6 @@ void mju_warning_s(const char* msg, const char* text) {
 }
 
 
-
 //------------------------------ malloc and free ---------------------------------------------------
 
 // allocate memory; byte-align on 64; pad size to multiple of 64
@@ -212,16 +207,18 @@ void* mju_malloc(size_t size) {
   // default allocator
   else {
     // pad size to multiple of 64
-    if ((size%64)) {
-      size += 64 - (size%64);
+    if (size > 0 && (size % 64)) {
+      size += 64 - (size % 64);
     }
 
     // allocate
-    ptr = mju_alignedMalloc(size, 64);
+    if (size > 0) {
+      ptr = mju_alignedMalloc(size, 64);
+    }
   }
 
   // error if null pointer
-  if (!ptr) {
+  if (!ptr && size > 0) {
     mju_error("Could not allocate memory");
   }
 

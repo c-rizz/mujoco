@@ -1144,12 +1144,13 @@ def _put_data_warp(
     d: mujoco.MjData,
     device: Optional[jax.Device] = None,
     naconmax: Optional[int] = None,
+    naccdmax: Optional[int] = None,
     njmax: Optional[int] = None,
 ) -> types.Data:
   """Puts mujoco.MjData onto a device, resulting in mjx.Data."""
 
   with wp.ScopedDevice('cpu'):  # pylint: disable=undefined-variable
-    dw = mjwp.put_data(m, d, nworld=1, naconmax=naconmax, njmax=njmax)  # pylint: disable=undefined-variable
+    dw = mjwp.put_data(m, d, nworld=1, naconmax=naconmax, naccdmax=naccdmax, njmax=njmax)  # pylint: disable=undefined-variable
 
   fields = _put_data_public_fields(d)
   for k in fields:
@@ -1184,6 +1185,7 @@ def put_data(
     impl: Optional[Union[str, types.Impl]] = None,
     nconmax: Optional[int] = None,
     naconmax: Optional[int] = None,
+    naccdmax: Optional[int] = None,
     njmax: Optional[int] = None,
     dummy_arg_for_batching: Optional[jax.Array] = None,
     keepalive_refs: Optional[Dict[int, Any]] = None,
@@ -1231,7 +1233,7 @@ def put_data(
   elif impl == types.Impl.WARP:
     _check_warp_installed()
     naconmax = nconmax if naconmax is None else naconmax
-    return _put_data_warp(m, d, device, naconmax, njmax)
+    return _put_data_warp(m, d, device, naconmax, naccdmax, njmax)
 
   raise NotImplementedError(
       f'put_data for implementation "{impl}" not implemented yet.'
